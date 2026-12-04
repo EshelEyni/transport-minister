@@ -1,0 +1,179 @@
+#include "core/map_camera.hpp"
+#include "core/options.hpp"
+
+#include <doctest/doctest.h>
+
+#include <format>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using transport::core::parseOptions;
+
+namespace {
+transport::core::ParseResult parse(std::vector<std::string_view> args) {
+    return parseOptions(args);
+}
+} // namespace
+
+TEST_CASE("no arguments means windowed mode") {
+    const auto result = parse({});
+    REQUIRE(result.options);
+    CHECK_FALSE(result.options->headless);
+    CHECK(result.error.empty());
+}
+
+TEST_CASE("--headless --frames N is parsed") {
+    const auto result = parse({"--headless", "--frames", "1234"});
+    REQUIRE(result.options);
+    CHECK(result.options->headless);
+    CHECK(result.options->frames == 1234);
+}
+
+TEST_CASE("--headless alone uses the default frame count") {
+    const auto result = parse({"--headless"});
+    REQUIRE(result.options);
+    CHECK(result.options->frames == 600);
+}
+
+TEST_CASE("bad frame counts are rejected") {
+    CHECK_FALSE(parse({"--headless", "--frames"}).options);
+    CHECK_FALSE(parse({"--headless", "--frames", "0"}).options);
+    CHECK_FALSE(parse({"--headless", "--frames", "-5"}).options);
+    CHECK_FALSE(parse({"--headless", "--frames", "12abc"}).options);
+    CHECK_FALSE(parse({"--headless", "--frames", ""}).options);
+}
+
+TEST_CASE("--frames without --headless is an error") {
+    const auto result = parse({"--frames", "10"});
+    CHECK_FALSE(result.options);
+    CHECK_FALSE(result.error.empty());
+}
+
+TEST_CASE("unknown options are rejected with a message") {
+    const auto result = parse({"--fly"});
+    CHECK_FALSE(result.options);
+    CHECK(result.error.find("--fly") != std::string::npos);
+}
+
+TEST_CASE("--help is recognized") {
+    const auto result = parse({"--help"});
+    REQUIRE(result.options);
+    CHECK(result.options->showHelp);
+}
+
+TEST_CASE("--screenshot PATH is parsed and needs a window") {
+    const auto shot = parse({"--screenshot", "city.png"});
+    REQUIRE(shot.options);
+    CHECK(shot.options->screenshotPath == "city.png");
+    CHECK_FALSE(parse({"--screenshot"}).options);
+    CHECK_FALSE(parse({"--screenshot", "a.png", "--headless"}).options);
+}
+
+TEST_CASE("without camera options the camera and timing stay as usual") {
+    const auto result = parse({"--screenshot", "city.png"});
+    REQUIRE(result.options);
+    CHECK_FALSE(result.options->lookAt);
+    CHECK_FALSE(result.options->viewHeight);
+    CHECK(result.options->benchFrames == 0);
+}
+
+TEST_CASE("--look-at X,Y is parsed as a ground point") {
+    const auto junction = parse({"--look-at", "-156.8,134.7"});
+    REQUIRE(junction.options);
+    REQUIRE(junction.options->lookAt);
+    CHECK(junction.options->lookAt->x == doctest::Approx(-156.8F));
+    CHECK(junction.options->lookAt->y == doctest::Approx(134.7F));
+
+    // Whole numbers and exponents are numbers too. It works without --screenshot.
+    const auto other = parse({"--look-at", "12,-3e2", "--headless"});
+    REQUIRE(other.options);
+    REQUIRE(other.options->lookAt);
+    CHECK(other.options->lookAt->x == doctest::Approx(12.0F));
+    CHECK(other.options->lookAt->y == doctest::Approx(-300.0F));
+}
+
+TEST_CASE("bad --look-at points are rejected") {
+    CHECK_FALSE(parse({"--look-at"}).options);          // missing
+    CHECK_FALSE(parse({"--look-at", ""}).options);      // empty
+    CHECK_FALSE(parse({"--look-at", "12"}).options);    // no comma
+    CHECK_FALSE(parse({"--look-at", "12,"}).options);   // no y
+    CHECK_FALSE(parse({"--look-at", ",5"}).options);    // no x
+    CHECK_FALSE(parse({"--look-at", "a,b"}).options);   // not numbers
+    CHECK_FALSE(parse({"--look-at", "1,2,3"}).options); // too many
+    CHECK_FALSE(parse({"--look-at", "1, 2"}).options);  // a space
+    CHECK_FALSE(parse({"--look-at", "1m,2m"}).options); // junk after the number
+    CHECK_FALSE(parse({"--look-at", "nan,0"}).options); // not finite
+    CHECK_FALSE(parse({"--look-at", "0,inf"}).options); // not finite
+    const auto result = parse({"--look-at", "north"});
+    CHECK(result.error.find("north") != std::string::npos); // the message quotes the bad value
+}
+
+TEST_CASE("--view-height M is parsed") {
+    const auto result = parse({"--view-height", "5250.5"});
+    REQUIRE(result.options);
+    REQUIRE(result.options->viewHeight);
+    CHECK(*result.options->viewHeight == doctest::Approx(5250.5F));
+
+    // Heights outside the zoom limits are not errors. The world clamps them.
+    const auto low = parse({"--view-height", "10"});
+    REQUIRE(low.options);
+    CHECK(*low.options->viewHeight == doctest::Approx(10.0F));
+}
+
+TEST_CASE("bad --view-height values are rejected") {
+    CHECK_FALSE(parse({"--view-height"}).options);
+    CHECK_FALSE(parse({"--view-height", ""}).options);
+    CHECK_FALSE(parse({"--view-height", "far"}).options);
+    CHECK_FALSE(parse({"--view-height", "5km"}).options);
+    CHECK_FALSE(parse({"--view-height", "0"}).options);
+    CHECK_FALSE(parse({"--view-height", "-70"}).options);
+    CHECK_FALSE(parse({"--view-height", "inf"}).options);
+    CHECK_FALSE(parse({"--view-height", "nan"}).options);
+}
+
+TEST_CASE("--bench N is parsed with --screenshot") {
+    const auto result = parse({"--screenshot", "shot.png", "--bench", "600"});
+    REQUIRE(result.options);
+    CHECK(result.options->benchFrames == 600);
+    CHECK(result.options->screenshotPath == "shot.png");
+
+    // The order of the options does not matter.
+    const auto reversed = parse({"--bench", "1", "--screenshot", "shot.png"});
+    REQUIRE(reversed.options);
+    CHECK(reversed.options->benchFrames == 1);
+
+    const auto most = parse(
+        {"--screenshot", "s.png", "--bench", std::to_string(transport::core::kMaxBenchFrames)});
+    REQUIRE(most.options);
+    CHECK(most.options->benchFrames == transport::core::kMaxBenchFrames);
+}
+
+TEST_CASE("bad --bench values are rejected") {
+    CHECK_FALSE(parse({"--screenshot", "s.png", "--bench"}).options);
+    CHECK_FALSE(parse({"--screenshot", "s.png", "--bench", ""}).options);
+    CHECK_FALSE(parse({"--screenshot", "s.png", "--bench", "0"}).options);
+    CHECK_FALSE(parse({"--screenshot", "s.png", "--bench", "-5"}).options);
+    CHECK_FALSE(parse({"--screenshot", "s.png", "--bench", "fast"}).options);
+    CHECK_FALSE(parse({"--screenshot", "s.png", "--bench", "1.5"}).options);
+    const std::string tooMany = std::to_string(transport::core::kMaxBenchFrames + 1);
+    CHECK_FALSE(parse({"--screenshot", "s.png", "--bench", tooMany}).options);
+}
+
+TEST_CASE("--bench without --screenshot is an error") {
+    const auto result = parse({"--bench", "600"});
+    CHECK_FALSE(result.options);
+    CHECK(result.error.find("--screenshot") != std::string::npos);
+    CHECK_FALSE(parse({"--bench", "600", "--headless"}).options);
+}
+
+TEST_CASE("the help text shows the real camera limits") {
+    using namespace transport::core;
+    const std::string_view help = usageText();
+    CHECK(help.find("--look-at") != std::string_view::npos);
+    CHECK(help.find("--bench") != std::string_view::npos);
+    // If a camera constant changes, this test reminds us to fix the help text.
+    CHECK(help.find(std::format("default {:g}", kViewDefaultHeight)) != std::string_view::npos);
+    CHECK(help.find(std::format("({:g} to {:g})", kViewMinHeight, kViewMaxHeight)) !=
+          std::string_view::npos);
+}
